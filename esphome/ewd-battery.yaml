@@ -1,0 +1,109 @@
+# ESPHome config: read EW-D battery passively from the BLE advertising.
+#
+# This is an example. It reads the transmitter battery level of EW-D EM
+# receivers passively, without a connection and without pairing, and forwards
+# it over HTTP to Bitfocus Companion as a custom variable. Two receivers are
+# shown here, receiver_a and receiver_b. Copy a block to add receiver_c,
+# receiver_d and so on, or delete one if you only have a single receiver.
+#
+# Adjust before flashing:
+#  - esp32 board, if not an S3.
+#  - The receiver MAC addresses (read them with nRF Connect).
+#  - WiFi in secrets.yaml, and the target host below.
+#  - Create a matching Companion custom variable for each receiver first.
+#
+# Protocol: see ../characteristics/advertising.md. Byte 21 in the raw
+# advertising is the battery in percent. In the manufacturer data here it is
+# index 14, because the two company id bytes are already removed. Device type
+# EM is index 0, value 2.
+
+substitutions:
+  name: ewd-battery
+  # MAC addresses of the EM receivers. Read them on the device.
+  mac_a: "AA:BB:CC:DD:EE:01"
+  mac_b: "AA:BB:CC:DD:EE:02"
+  # Target host and port for the HTTP forward.
+  companion_host: "192.168.1.50:8000"
+
+esphome:
+  name: ${name}
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf
+
+logger:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+http_request:
+  useragent: esphome/ewd-battery
+  timeout: 5s
+  verify_ssl: false
+
+# Set a Companion custom variable.
+# POST /api/custom-variable/<name>/value?value=<value>
+script:
+  - id: push_to_companion
+    parameters:
+      varname: string
+      value: int
+    then:
+      - http_request.post:
+          url: !lambda |-
+            return "http://${companion_host}/api/custom-variable/" +
+                   varname + "/value?value=" + to_string(value);
+
+sensor:
+  - platform: template
+    name: "Receiver A battery"
+    id: receiver_a_batt
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    # If no advertising arrived for 90 s, invalidate the value so nobody
+    # trusts a stale reading.
+    filters:
+      - timeout: 90s
+    on_value:
+      - script.execute:
+          id: push_to_companion
+          varname: "receiver_a_batt"
+          value: !lambda "return (int) x;"
+
+  - platform: template
+    name: "Receiver B battery"
+    id: receiver_b_batt
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    filters:
+      - timeout: 90s
+    on_value:
+      - script.execute:
+          id: push_to_companion
+          varname: "receiver_b_batt"
+          value: !lambda "return (int) x;"
+
+esp32_ble_tracker:
+  scan_parameters:
+    active: false      # passive, listen only
+    continuous: true
+  on_ble_manufacturer_data_advertise:
+    - mac_address: ${mac_a}
+      manufacturer_id: "0494"    # Sennheiser company id 0x0494
+      then:
+        - lambda: |-
+            // x is the manufacturer data without the two company id bytes.
+            // Index 0 is the device type, 2 means EW-D EM.
+            if (x.size() < 15) return;
+            if (x[0] != 2) return;
+            id(receiver_a_batt).publish_state(x[14]);
+    - mac_address: ${mac_b}
+      manufacturer_id: "0494"
+      then:
+        - lambda: |-
+            if (x.size() < 15) return;
+            if (x[0] != 2) return;
+            id(receiver_b_batt).publish_state(x[14]);
